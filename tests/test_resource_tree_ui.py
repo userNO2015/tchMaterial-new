@@ -15,7 +15,7 @@ import pytest
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src.tchmaterial_parser.ui import resource_tree, runtime, theme
+from src.tchmaterial_parser.ui import catalog_panel, resource_tree, runtime, theme
 
 
 RESOURCES = {"books": {"display_name": "电子教材", "children": {
@@ -173,6 +173,47 @@ class ResourceTreeUITest(unittest.TestCase):
         self.assert_state("books:primary:b", "checked")
         self.toggle("books:primary:b")
         self.assertEqual(self.lines(), {external})
+
+    def test_source_switch_preserves_urls_and_ignores_late_results(self):
+        wrapper = ttk.Frame(self.root)
+        workers = []
+        group_name = "小学 / 一年级 / 语文 / 统编版"
+        catalog = ((group_name,), group_name, {"zjer-308": {"display_name": "语文", "zjer_id": 308}})
+        self.urls.insert("end", self.url("a"))
+
+        def wait_poll():
+            self.root.after(120, self.root.quit)
+            self.root.mainloop()
+
+        with patch.object(catalog_panel, "thread_it", workers.append), patch.object(catalog_panel.ResourceHelper, "fetch_resource_list", return_value=RESOURCES), patch.object(catalog_panel.zjer, "fetch_catalog", side_effect=[ValueError("目录加载失败"), catalog]):
+            catalog_panel.build_catalog_panel(wrapper, self.urls)
+            widgets = list(self.descendants(wrapper))
+            source, group = [w for w in widgets if isinstance(w, ttk.Combobox)]
+            self.tree = next(w for w in widgets if isinstance(w, ttk.Treeview))
+            retry = next(w for w in widgets if isinstance(w, ttk.Button) and w.cget("text") == "重试")
+            source.current(1)
+            source.event_generate("<<ComboboxSelected>>")
+            self.root.update()
+            workers.pop()()
+            wait_poll()
+            self.assertTrue(retry.grid_info())
+            retry.invoke()
+            workers.pop()()
+            wait_poll()
+            workers.pop()()  # 初始源较晚才返回，不得覆盖之江汇。
+            wait_poll()
+            self.assertEqual(group.get(), group_name)
+            self.assertEqual(self.tree.get_children(), ("zjer-308",))
+            self.toggle("zjer-308")
+            expected = {self.url("a"), "https://k.zjer.cn/learn/detail?id=308"}
+            self.assertEqual(self.lines(), expected)
+            theme.apply_theme("dark")
+            source.current(0)
+            source.event_generate("<<ComboboxSelected>>")
+            self.root.update()
+            self.assertEqual(self.tree.get_children(), ("books",))
+            self.assert_state("books:primary:a", "checked")
+            self.assertEqual(self.lines(), expected)
 
 
 @pytest.mark.parametrize("case", unittest.defaultTestLoader.getTestCaseNames(ResourceTreeUITest))

@@ -14,6 +14,7 @@ authors = [{name = "肥宅水水呀"}, {name = "晨叶梦春", email = "wuziqian
 dependencies = [
     "pillow>=10,<13",
     "psutil>=5.9,<8",
+    "playwright>=1.48,<2",
     # pypdf 的 AES 后端依赖 cryptography；缺失时会回退到纯 Python 实现，AES 加密教材无法写入书签
     "pypdf[crypto]>=6.18,<7",
     # cryptography 46.0.4 起不再发布 Windows Arm64 轮子，46.0.3 是最后一个提供轮子的版本

@@ -7,6 +7,7 @@ import tkinter as tk
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from queue import Empty, SimpleQueue
 from tkinter import ttk, messagebox, filedialog
 from urllib.parse import urlsplit, urlunsplit
 from xml.etree import ElementTree
@@ -15,13 +16,16 @@ from requests import RequestException
 
 from . import runtime
 from .runtime import thread_it, ui_call
-from .. import config
+from .. import config, zjer
 from ..api import ResourceInfo, parse
 from ..bookmarks import add_bookmarks
 from ..network import REQUEST_TIMEOUT, request_headers, session
 from ..platform_utils import print_error
 
 download_states: list[dict] = [] # 初始化下载状态
+PARSE_TIMEOUT_SECONDS = 60
+_PARSE_POLL_INTERVAL_MS = 50
+_PARSE_FAILURE_REASON = "未能获取可下载的资源。请检查页面链接、网络连接与 Access Token，再重新解析。"
 PRIVATE_DOWNLOAD_HOSTS = tuple(f"r{index}-ndr-private.ykt.cbern.com.cn" for index in range(1, 4))
 # 私有 CDN 在短时间连打时会回 400（有时带 InvalidArgument，有时几乎空包）。
 # 立刻换 r2/r3 只会把限流打得更死；同地址稍等再签一次即可。
@@ -97,12 +101,12 @@ def request_download(url: str, cancel: threading.Event | None = None):
                 raise DownloadStopped()
             try:
                 _pace_request()
-                response = session.get(
-                    candidate_url,
-                    headers=request_headers(candidate_url),
-                    stream=True,
-                    timeout=REQUEST_TIMEOUT,
-                )
+                if zjer.is_pdf(candidate_url):
+                    response = zjer.public_session.get(candidate_url, stream=True, timeout=REQUEST_TIMEOUT)
+                else:
+                    response = session.get(
+                        candidate_url, headers=request_headers(candidate_url), stream=True, timeout=REQUEST_TIMEOUT,
+                    )
             except RequestException as e:
                 last_exception = e
                 break
@@ -148,6 +152,8 @@ def download_failure_reason(response, attempted_urls: list[str]) -> str:
     if error_code:
         reason += f"（{error_code}）"
 
+    if attempted_urls and zjer.is_pdf(attempted_urls[0]):
+        return f"之江汇：{reason}"
     if status_code in (401, 403):
         if config.access_token:
             reason += "，Access Token 可能已过期或无效，请重新设置"
@@ -288,10 +294,10 @@ def download_summary(states: list[dict]) -> str:
             parts.append(f"{status} {counts[status]}")
     return " · ".join(parts)
 
-def show_parse_progress(current: int, total: int) -> None: # 后台解析大量链接时在进度标签上反馈进度；下载进行中则让位给下载进度
+def show_parse_progress(current: int, total: int) -> None:
     if _batch_running:
         return
-    ui_call(progress_label.config, text=f"正在解析链接 {current}/{total}")
+    progress_label.config(text=f"正在解析链接 {current}/{total}")
 
 def refresh_download_progress() -> None:
     states = list(download_states)
@@ -301,63 +307,96 @@ def refresh_download_progress() -> None:
     progress_label.config(text=download_summary(states) if states else "等待下载")
 
 
-def record_parse_results(urls: list[str], failed_urls: set[str], show: bool = True) -> None:
+def record_parse_results(urls: list[str], failures: dict[str, str], show: bool = True) -> None:
     """解析错误也进入同一列表；再次解析成功后移除对应的旧错误。"""
     download_states[:] = [
         state for state in download_states
         if not (state.get("kind") == "parse" and state["download_url"] in urls)
     ]
-    for url in urls:
-        if url in failed_urls:
-            state = create_download_state(url, "")
-            state.update(kind="parse", title="资源页面解析失败", finished=True,
-                         failed_reason="未能获取可下载的资源。请检查页面链接、网络连接与 Access Token，再重新解析。")
-            download_states.append(state)
-    if failed_urls and show:
+    for url, reason in failures.items():
+        state = create_download_state(url, "")
+        state.update(kind="parse", title="资源页面解析失败", finished=True, failed_reason=reason)
+        download_states.append(state)
+    if failures and show:
         show_download_manager()
 
 def collect_parsed_resources(
-    parse_fn: Callable[[str, bool], list[ResourceInfo] | None],
-    urls: list[str],
-    bookmarks: bool,
-    on_progress: Callable[[int, int], None] | None = None,
-) -> tuple[list[ResourceInfo], set[str]]:
-    """逐条解析链接并汇总结果：按资源直链去重，解析失败的链接单独收集。"""
+    results: list[tuple[str, list[ResourceInfo] | None]],
+) -> tuple[list[ResourceInfo], dict[str, str]]:
+    """按资源直链去重，并记录解析失败的页面。"""
     resources_info_list: list[ResourceInfo] = []
     resource_urls: set[str] = set()
-    failed_urls: set[str] = set()
-    for index, url in enumerate(urls):
-        if on_progress:
-            on_progress(index + 1, len(urls))
-        try:
-            resources_info = parse_fn(url, bookmarks)
-        except Exception as error:
-            print_error(RuntimeError(redact_access_token(str(error))))
-            resources_info = None
+    failures: dict[str, str] = {}
+    for url, resources_info in results:
         if not resources_info:
-            failed_urls.add(url)
+            failures[url] = ("无法读取之江汇教材，请确认已安装 Chrome 或 Edge，且官网能正常打开此教材。"
+                             if zjer.detail_id(url) else _PARSE_FAILURE_REASON)
             continue
         for resource in resources_info:
             if resource.url in resource_urls: # 直接使用 resources_info_list 会报错（list 不可哈希）
                 continue
             resources_info_list.append(resource)
             resource_urls.add(resource.url)
-    return resources_info_list, failed_urls
+    return resources_info_list, failures
 
 def parse_urls_in_background(
     urls: list[str],
     bookmarks: bool,
-    on_finished: Callable[[list[ResourceInfo], set[str]], None],
+    on_finished: Callable[[list[ResourceInfo], dict[str, str]], None],
 ) -> None:
-    """在后台线程逐条解析链接，完成后回到主线程执行 on_finished(资源列表, 失败链接集合)。
+    """后台线程只提交结果，由主线程负责进度、截止时间和收尾。"""
+    if not urls:
+        on_finished([], {})
+        return
 
-    批量选择的链接可能多达上百条，逐条解析需多次网络请求，放在主线程会让界面未响应。
-    """
+    deadline = time.monotonic() + PARSE_TIMEOUT_SECONDS
+    results: SimpleQueue[tuple[str, list[ResourceInfo] | None]] = SimpleQueue()
+    completed: list[tuple[str, list[ResourceInfo] | None]] = []
+
     def worker() -> None:
-        resources_info_list, failed_urls = collect_parsed_resources(parse, urls, bookmarks, show_parse_progress)
-        ui_call(on_finished, resources_info_list, failed_urls)
+        for url in urls:
+            if runtime.app_closing or time.monotonic() >= deadline:
+                return
+            try:
+                resources_info = parse(url, bookmarks, deadline=deadline)
+            except Exception as error:
+                print_error(RuntimeError(redact_access_token(str(error))))
+                resources_info = None
+            if time.monotonic() >= deadline:
+                return
+            results.put((url, resources_info))
 
-    thread_it(worker)
+    def poll_results() -> None:
+        if runtime.app_closing:
+            return
+        expired = time.monotonic() >= deadline
+        previous_count = len(completed)
+        while True:
+            try:
+                completed.append(results.get_nowait())
+            except Empty:
+                break
+
+        if len(completed) == len(urls) or expired:
+            resources, failures = collect_parsed_resources(completed)
+            reason = f"解析超时（{PARSE_TIMEOUT_SECONDS} 秒）。请检查网络连接，或减少链接数量后重试。"
+            for url in urls[len(completed):]:
+                failures[url] = reason
+            on_finished(resources, failures)
+            return
+
+        if len(completed) != previous_count:
+            show_parse_progress(len(completed) + 1, len(urls))
+        runtime.root.after(_PARSE_POLL_INTERVAL_MS, poll_results)
+
+    show_parse_progress(1, len(urls))
+    try:
+        thread_it(worker)
+    except RuntimeError as error:
+        print_error(error)
+        on_finished([], dict.fromkeys(urls, "无法启动解析，请重试。"))
+        return
+    runtime.root.after(_PARSE_POLL_INTERVAL_MS, poll_results)
 
 def parse_and_copy() -> None: # 解析并复制链接
     global _parsing_copy
@@ -368,15 +407,15 @@ def parse_and_copy() -> None: # 解析并复制链接
     copy_btn.config(state="disabled") # 解析期间禁用按钮，避免重复触发
     _parsing_copy = True
 
-    def copy_urls(resources_info_list: list[ResourceInfo], failed_urls: set[str]) -> None: # 解析完成后在主线程复制链接
+    def copy_urls(resources_info_list: list[ResourceInfo], failures: dict[str, str]) -> None: # 解析完成后在主线程复制链接
         global _parsing_copy
         _parsing_copy = False
         copy_btn.config(state="normal") # 恢复按钮为启用状态
+        record_parse_results(list(urls), failures)
         if not _parsing_download:
             refresh_download_progress()
 
         resource_urls = {resource.url for resource in resources_info_list}
-        record_parse_results(list(urls), failed_urls)
 
         if resource_urls:
             try:
@@ -384,6 +423,9 @@ def parse_and_copy() -> None: # 解析并复制链接
                 url_text.clipboard_clear()
                 url_text.clipboard_append(resource_urls_str) # 将链接复制到剪贴板
                 if url_text.clipboard_get() == resource_urls_str: # 检查剪贴板内容是否正确
+                    if all(zjer.is_pdf(resource_url) for resource_url in resource_urls):
+                        messagebox.showinfo("提示", "之江汇 PDF 链接已复制到剪贴板。")
+                        return
                     # 真实 X-ND-AUTH 必须按每条 URL 现算，不能把某一次的 nonce/mac 当作通用头复制出去。
                     messagebox.showinfo(
                         "提示",
@@ -421,7 +463,7 @@ def download(urls: list[str] | None = None) -> None: # 下载资源文件
     if urls is None:
         urls = list(dict.fromkeys(line.strip() for line in url_text.get("1.0", "end").splitlines() if line.strip()))
 
-    if config.access_token and not config.access_token.isascii(): # 判断 Access Token 中是否包含非 ASCII 字符
+    if config.access_token and not config.access_token.isascii() and any(not (zjer.is_pdf(url) or zjer.detail_id(url)) for url in urls):
         messagebox.showwarning("警告", "Access Token 不正确（包含非 ASCII 字符），请点击“设置 Token”按钮重新填写。")
         download_btn.config(state="normal") # 恢复下载按钮为启用状态
         return
@@ -433,16 +475,16 @@ def download(urls: list[str] | None = None) -> None: # 下载资源文件
     _parsing_download = True
     download_btn.config(text="正在解析")
 
-    def start_downloads(resources_info_list: list[ResourceInfo], failed_urls: set[str]) -> None: # 解析完成后在主线程选择保存位置并开始下载
+    def start_downloads(resources_info_list: list[ResourceInfo], failures: dict[str, str]) -> None: # 解析完成后在主线程选择保存位置并开始下载
         global _parsing_download
-        record_parse_results(urls, failed_urls, show=False)
+        record_parse_results(urls, failures, show=False)
 
         def restore_download_btn() -> None: # 未产生下载任务时恢复界面状态
             global _parsing_download
             _parsing_download = False
             refresh_download_progress()
             download_btn.config(state="normal", text="下载")
-            if failed_urls:
+            if failures:
                 show_download_manager()
 
         if len(resources_info_list) > 1:
@@ -616,6 +658,10 @@ def download_file(url: str, save_path: str, chapters: list[dict] | None = None, 
                 if current_state["total_size"] > 0 and current_state["downloaded_size"] != current_state["total_size"]: # 文件下载不完整
                     current_state["failed_reason"] = f"文件下载不完整，需下载 {current_state['total_size']} 字节，实际下载 {current_state['downloaded_size']} 字节"
                 else:
+                    if zjer.is_pdf(url):
+                        with open(temp_path, "rb") as source:
+                            if source.read(5) != b"%PDF-":
+                                raise ValueError("之江汇返回的文件不是 PDF，请检查资源链接。")
                     if chapters: # 添加书签
                         current_state["phase"] = "写入书签"
                         add_bookmarks(temp_path, chapters)

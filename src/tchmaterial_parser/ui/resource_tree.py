@@ -3,7 +3,7 @@
 
 import io
 import tkinter as tk
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from tkinter import ttk
 import tkinter.font as tkfont
 from PIL import Image, ImageDraw, ImageOps, ImageTk
@@ -15,8 +15,11 @@ from ..catalog import count_resource_items, filter_resource_items
 from ..images import fit_cover_image
 from ..network import session
 from ..platform_utils import os_name, print_error
+from ..zjer import SITE as ZJER_SITE
 
 def build_resource_url(item_path: str, resource_data: dict) -> str: # 根据树项路径与资源数据生成资源页面链接
+    if "zjer_id" in resource_data:
+        return f"{ZJER_SITE}/learn/detail?id={resource_data['zjer_id']}"
     resource_type = resource_data.get("resource_type_code") or "assets_document"
     content_id = resource_data.get("content_id") or item_path.split(":")[-1]
     root_id = item_path.split(":")[0]
@@ -87,7 +90,7 @@ def draw_checkbox_image(size: int, state: str, colors: dict[str, str]) -> Image.
         draw.line((inset, size / 2, size - inset, size / 2), fill=colors["selbg"], width=border_width)
     return image.resize((target_size, target_size), Image.Resampling.LANCZOS)
 
-def build_resource_tree(pane: ttk.Frame, resource_list: dict[str, dict], url_text: tk.Text) -> None: # 在给定的子框架内构建资源列表
+def build_resource_tree(pane: ttk.Frame, resource_list: dict[str, dict], url_text: tk.Text) -> Callable[[dict], None]:
     pane.columnconfigure(0, weight=1)
     pane.rowconfigure(2, weight=1)
 
@@ -216,6 +219,8 @@ def build_resource_tree(pane: ttk.Frame, resource_list: dict[str, dict], url_tex
             treeview.item(item_id, image=image)
 
     def apply_tree_icon(item_id: str, image: Image.Image | None) -> None:
+        if item_id not in leaf_urls:
+            return
         loading_tree_images.discard(item_id)
         if image is not None:
             tree_image = fit_cover_image(image, tree_cover_size)
@@ -501,3 +506,18 @@ def build_resource_tree(pane: ttk.Frame, resource_list: dict[str, dict], url_tex
     runtime.root.bind("<Control-f>", focus_search)
     if os_name == "Darwin":
         runtime.root.bind("<Command-f>", focus_search)
+
+    def replace_resources(items: dict) -> None:
+        nonlocal resource_list, leaf_urls
+        resource_list = items
+        leaf_urls = {key: build_resource_url(key, data) for key, data in iter_leaf_resources(items)}
+        tree_cover_images.clear()
+        tree_preview_images.clear()
+        tree_item_images.clear()
+        loading_tree_images.clear()
+        checked_items.clear()
+        update_checked_count()
+        refresh_resource_tree()
+        sync_checked_items()
+
+    return replace_resources

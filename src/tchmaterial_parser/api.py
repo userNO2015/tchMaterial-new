@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
 # 解析单个资源页面，获取资源标题、下载直链、文件格式与章节目录
 
-import re
+import re, time
 from typing import NamedTuple
 from urllib.parse import urlparse, parse_qs
 
+from . import zjer
 from .network import REQUEST_TIMEOUT, headers, request_headers, session
 from .platform_utils import print_error
 
@@ -84,8 +85,20 @@ def select_audio_playback(ti_items: list[dict]) -> tuple[str, str] | None:
             return resource_url, source_format
     return None
 
-def parse(url: str, bookmarks: bool) -> list[ResourceInfo] | None: # 解析资源，获取资源下载链接
+def parse(url: str, bookmarks: bool, *, deadline: float | None = None) -> list[ResourceInfo] | None: # 解析资源，获取资源下载链接
+    def get_metadata(url: str, **kwargs):
+        # 界面独立处理超时；阻塞的请求返回后，不再发起超过期限的新请求。
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("解析超时")
+            kwargs["timeout"] = tuple(min(limit, remaining) for limit in REQUEST_TIMEOUT)
+        return session.get(url, **kwargs)
+
     try:
+        if zjer.is_pdf(url) or zjer.detail_id(url):
+            title, pdf_url = zjer.resolve_pdf(url)
+            return [ResourceInfo(title, pdf_url, "pdf", [], relative_dir=("之江汇",))]
         resources_info: list[ResourceInfo] = []
 
         # 1. 提取 URL 中的 contentId 与 contentType
@@ -163,17 +176,17 @@ def parse(url: str, bookmarks: bool) -> list[ResourceInfo] | None: # 解析资�
         # 其中 $.ti_items 的每一项对应一个资源
 
         if re.search(r"^https?://([^/]+)/tchMaterial/detail", url) and content_type == "assets_document": # 对普通电子课本的解析
-            response = session.get(f"https://s-file-1.ykt.cbern.com.cn/zxx/ndrv2/resources/tch_material/details/{content_id}.json")
+            response = get_metadata(f"https://s-file-1.ykt.cbern.com.cn/zxx/ndrv2/resources/tch_material/details/{content_id}.json")
         elif content_type == "national_lesson": # 对课程资源的解析
-            response = session.get(f"https://s-file-1.ykt.cbern.com.cn/zxx/ndrv2/national_lesson/resources/details/{content_id}.json")
+            response = get_metadata(f"https://s-file-1.ykt.cbern.com.cn/zxx/ndrv2/national_lesson/resources/details/{content_id}.json")
         elif content_type == "quality_course": # 对精品课的解析
-            response = session.get(f"https://s-file-1.ykt.cbern.com.cn/zxx/ndrv2/resources/{content_id}.json")
+            response = get_metadata(f"https://s-file-1.ykt.cbern.com.cn/zxx/ndrv2/resources/{content_id}.json")
         elif content_type == "prepare_sub_type": # 对备课资源的解析
-            response = session.get(f"https://s-file-1.ykt.cbern.com.cn/zxx/ndrv2/prepare_sub_type/resources/details/{content_id}.json")
+            response = get_metadata(f"https://s-file-1.ykt.cbern.com.cn/zxx/ndrv2/prepare_sub_type/resources/details/{content_id}.json")
         elif re.search(r"^https?://([^/]+)/syncClassroom/detail", url): # 知识点微课等
-            response = session.get(f"https://s-file-1.ykt.cbern.com.cn/zxx/ndrv2/{content_type}/resources/details/{content_id}.json")
+            response = get_metadata(f"https://s-file-1.ykt.cbern.com.cn/zxx/ndrv2/{content_type}/resources/details/{content_id}.json")
         else: # 对专题课程（含电子课本、视频等）、其他类型资源的解析
-            response = session.get(f"https://s-file-1.ykt.cbern.com.cn/zxx/ndrs/special_edu/resources/details/{content_id}.json")
+            response = get_metadata(f"https://s-file-1.ykt.cbern.com.cn/zxx/ndrs/special_edu/resources/details/{content_id}.json")
 
         data: dict = response.json()
         root_edition = get_edition_name(data)
@@ -247,7 +260,7 @@ def parse(url: str, bookmarks: bool) -> list[ResourceInfo] | None: # 解析资�
                     if mapping_url:
                         # a. 下载 mapping 文件获取页码和 ebook_id。
                         # mapping 也在 ndr-private 上，必须按 URL 现算 X-ND-AUTH，不能用全局占位头。
-                        map_resp = session.get(
+                        map_resp = get_metadata(
                             mapping_url,
                             headers=request_headers(mapping_url),
                             timeout=REQUEST_TIMEOUT,
@@ -264,7 +277,7 @@ def parse(url: str, bookmarks: bool) -> list[ResourceInfo] | None: # 解析资�
 
                         # b. 如果有 ebook_id，在课程接口下载完整的目录树（tree API）
                         if ebook_id:
-                            tree_resp = session.get(f"https://s-file-1.ykt.cbern.com.cn/zxx/ndrv2/national_lesson/trees/{ebook_id}.json", headers=headers)
+                            tree_resp = get_metadata(f"https://s-file-1.ykt.cbern.com.cn/zxx/ndrv2/national_lesson/trees/{ebook_id}.json", headers=headers)
                             tree_data: list[dict] | dict = tree_resp.json()
 
                             # 递归函数：合并 tree 的标题和 mapping 的页码
@@ -314,7 +327,7 @@ def parse(url: str, bookmarks: bool) -> list[ResourceInfo] | None: # 解析资�
             )
 
         if content_type == "thematic_course": # 专题课程
-            resources_resp = session.get(f"https://s-file-1.ykt.cbern.com.cn/zxx/ndrs/special_edu/thematic_course/{content_id}/resources/list.json")
+            resources_resp = get_metadata(f"https://s-file-1.ykt.cbern.com.cn/zxx/ndrs/special_edu/thematic_course/{content_id}/resources/list.json")
             resources_data: list[dict] = resources_resp.json()
             for resource in resources_data:
                 resource_info = get_resource_info(resource, data["title"], root_edition)
@@ -335,7 +348,7 @@ def parse(url: str, bookmarks: bool) -> list[ResourceInfo] | None: # 解析资�
 
             if content_type == "assets_document": # 教材可能带有配套的音频资源（如英语教材听力）
                 try:
-                    audios_resp = session.get(f"https://s-file-1.ykt.cbern.com.cn/zxx/ndrs/resources/{content_id}/relation_audios.json")
+                    audios_resp = get_metadata(f"https://s-file-1.ykt.cbern.com.cn/zxx/ndrs/resources/{content_id}/relation_audios.json")
                     audios_data: list[dict] = audios_resp.json()
                     for audio in audios_data:
                         audio_info = get_resource_info(audio, data.get("title"), root_edition)

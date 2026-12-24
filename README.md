@@ -111,6 +111,8 @@ yay -S tchmaterial-parser
 
 将电子课本的**预览页面网址**粘贴到工具文本框中，支持多个 URL（每行一个）。
 
+也可以在左侧「目录源」选择「国家中小学智慧教育平台」或「之江汇课程中心」。之江汇按学段、年级、学科和版本加载教材，切换目录不会清空右侧已经选好的链接。读取之江汇在线目录和详情页需要本机安装 Chrome、Edge 或 Chromium；不会使用浏览器中已登录的账号。`wkfile.zjer.cn` 的 HTTPS PDF 直链可直接粘贴下载，无需浏览器或智慧教育平台 Token。
+
 **示例网址**：
 
 ```text
@@ -266,3 +268,26 @@ https://basic.smartedu.cn/tchMaterial/detail?contentType=assets_document&content
 <div align="center">
 <sub>如果这个工具对您有帮助，欢迎点一个 ⭐ Star 支持一下！</sub>
 </div>
+
+
+
+cd "/path/to/tchMaterial-parser-main"
+
+brew install python-tk@3.14
+python3 -m tkinter
+
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e .
+python src/main.py
+
+"$HOME/.local/share/uv/python/cpython-3.12.14-macos-aarch64-none/bin/python3" -m venv .venv-tk
+.venv-tk/bin/python -m pip install -e .
+.venv-tk/bin/python src/main.py
+
+cd "/path/to/tchMaterial-parser-main"
+"$HOME/.local/share/uv/python/cpython-3.12.14-macos-aarch64-none/bin/python3" -m venv .venv-tk
+
+.venv-tk/bin/python -m pip install -e . pyinstaller
+.venv-tk/bin/python -m PyInstaller --clean --workpath .tmp/pyinstaller ./tchMaterial-parser.spec
+open dist/tchMaterial-parser.app

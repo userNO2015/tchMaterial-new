@@ -1,5 +1,6 @@
 import json
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from requests import ReadTimeout, Response
@@ -59,14 +60,25 @@ class RequestTimeoutTest(unittest.TestCase):
         self.session.get("https://example.com/details.json", timeout=(1, 2))
         self.assertEqual(self.adapter.calls[0][1], (1, 2))
 
+    def test_metadata_uses_remaining_budget_and_skips_requests_after_deadline(self):
+        clock = SimpleNamespace(monotonic=Mock(side_effect=[98, 100, 101]))
+        with patch.object(api, "session", self.session), patch.object(api, "time", clock), patch.object(api, "print_error"):
+            result = api.parse("https://basic.smartedu.cn/tchMaterial/detail?contentId=book", True, deadline=100)
+
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0].chapters, [])
+        self.assertEqual(len(self.adapter.calls), 1)
+        self.assertEqual(self.adapter.calls[0][1], (2, 2))
+
     def test_timeout_does_not_block_remaining_urls_or_completion_callback(self):
         bad = "https://basic.smartedu.cn/tchMaterial/detail?contentId=bad"
         good = "https://basic.smartedu.cn/tchMaterial/detail?contentId=good"
         completed = Mock()
-        with patch.object(api, "session", self.session), patch.object(api, "print_error"), patch.object(download_panel, "progress_label", Mock(), create=True), patch.object(download_panel, "download_states", []), patch.object(download_panel, "thread_it", lambda fn: fn()), patch.object(download_panel, "ui_call", lambda fn, *args, **kwargs: fn(*args, **kwargs)):
+        root = SimpleNamespace(after=lambda _delay, fn: fn())
+        with patch.object(api, "session", self.session), patch.object(api, "print_error"), patch.object(download_panel, "progress_label", Mock(), create=True), patch.object(download_panel, "thread_it", lambda fn: fn()), patch.object(download_panel.runtime, "root", root, create=True):
             download_panel.parse_urls_in_background([bad, good], False, completed)
 
         completed.assert_called_once()
         resources, failed = completed.call_args.args
         self.assertEqual([resource.url for resource in resources], ["https://example.com/book.pdf"])
-        self.assertEqual(failed, {bad})
+        self.assertEqual(list(failed), [bad])

@@ -268,12 +268,13 @@ def test_invalid_pdf_does_not_replace_existing_file(downloads, monkeypatch):
 
 def test_parse_failure_records_are_deduplicated_and_resolved(downloads):
     urls = ["https://example.com/1", "https://example.com/2"]
-    panel.record_parse_results(urls, set(urls))
-    panel.record_parse_results(urls, {urls[0]})
+    panel.record_parse_results(urls, dict.fromkeys(urls, "解析失败"))
+    panel.record_parse_results(urls, {urls[0]: "解析超时"})
     assert len(panel.download_states) == 1
     assert panel.task_status(panel.download_states[0]) == "解析失败"
     assert panel.download_states[0]["download_url"] == urls[0]
-    panel.record_parse_results([urls[0]], set())
+    assert panel.download_states[0]["failed_reason"] == "解析超时"
+    panel.record_parse_results([urls[0]], {})
     assert not panel.download_states
 
 

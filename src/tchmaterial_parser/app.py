@@ -8,13 +8,12 @@ import psutil
 from PIL import Image, ImageTk
 
 from . import __version__
-from .catalog import ResourceHelper
 from .config import load_access_token, load_config, save_config
 from .images import make_icon_image, render_system_emoji
-from .platform_utils import ctypes, os_name, print_error, resource_path, win32api, win32con, win32gui, win32print
+from .platform_utils import ctypes, os_name, resource_path, win32api, win32con, win32gui, win32print
 from .ui import download_panel, runtime, theme
 from .ui.about_window import show_about_window
-from .ui.resource_tree import build_resource_tree
+from .ui.catalog_panel import build_catalog_panel
 from .ui.runtime import scaled
 from .ui.token_window import show_access_token_window
 from .ui.widgets import auto_hide_scrollbar, bind_context_menu, bind_tab_navigation, center_window
@@ -44,14 +43,6 @@ def main() -> None: # 程序入口：初始化界面并进入主循环
     # 配置只读取一次，同时用于恢复 Access Token 与主题
     saved_config = load_config()
     load_access_token(saved_config)
-
-    # 获取资源列表
-    try:
-        resource_list = ResourceHelper().fetch_resource_list()
-    except Exception as e:
-        print_error(e)
-        resource_list = {}
-        messagebox.showwarning("警告", "获取资源列表失败，请手动填写资源链接，或重新打开本程序") # 弹出警告窗口
 
     # GUI
     # 默认类名 Tk 为所有 Tkinter 程序共用，Linux 桌面无法据此关联本程序的 .desktop 文件与图标；
@@ -255,7 +246,7 @@ def main() -> None: # 程序入口：初始化界面并进入主循环
     text_scrollbar.grid(row=1, column=1, sticky="ns")
     url_text.focus()
 
-    build_resource_tree(treeview_pane, resource_list, url_text) # 构建左侧资源列表（需要 URL 输入框以便选中资源时写入网址）
+    build_catalog_panel(treeview_pane, url_text)
 
     # 底部状态栏：下载进度标签与横向铺满的进度条
     # 底部各栏都以 side="bottom" 先行打包，最后才打包上方的内容区，这样窗口高度不足时被压缩的是内容区，而不是把底部控件挤出窗口
